@@ -1,0 +1,116 @@
+name: Build Streamlink pour Mac (DMG)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14          # Mac Apple Silicon (M1/M2/M3/M4)
+            arch: apple-silicon
+          - runner: macos-15-intel    # Mac Intel
+            arch: intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer Streamlink + PyInstaller (dans le runner seulement)
+        run: |
+          python -m venv venv
+          . venv/bin/activate
+          pip install --upgrade pip
+          pip install streamlink pyinstaller
+          streamlink --version
+
+      - name: Compiler le binaire autonome
+        run: |
+          . venv/bin/activate
+          cat > entry.py <<'PY'
+          from streamlink_cli.main import main
+          if __name__ == "__main__":
+              main()
+          PY
+          pyinstaller --noconfirm --clean --name streamlink \
+            --collect-all streamlink \
+            --collect-all streamlink_cli \
+            --collect-all pycountry \
+            --collect-all certifi \
+            --copy-metadata streamlink \
+            entry.py
+          ./dist/streamlink/streamlink --version
+          ./dist/streamlink/streamlink --can-handle-url twitch.tv/test
+
+      - name: Créer Streamlink.app
+        run: |
+          APP="dist/Streamlink.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp -R dist/streamlink "$APP/Contents/Resources/streamlink"
+
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Streamlink</string>
+            <key>CFBundleDisplayName</key><string>Streamlink</string>
+            <key>CFBundleIdentifier</key><string>local.streamlink.recorder</string>
+            <key>CFBundleExecutable</key><string>Streamlink</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleVersion</key><string>1.0</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+          </dict>
+          </plist>
+          PLIST
+
+          # Lanceur de l'app : ouvre Terminal avec le script d'enregistrement
+          cat > "$APP/Contents/MacOS/Streamlink" <<'SH'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")/../Resources" && pwd)"
+          open -a Terminal "$DIR/record.command"
+          SH
+
+          cat > "$APP/Contents/Resources/record.command" <<'SH'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          SL="$DIR/streamlink/streamlink"
+          OUT="$HOME/Movies/Streamlink"
+          mkdir -p "$OUT"
+          clear
+          echo "=== Enregistreur Twitch (Streamlink) ==="
+          echo "Les fichiers vont dans : $OUT"
+          echo
+          printf "Nom de la chaîne ou URL : "
+          read -r CH
+          CH="${CH##*twitch.tv/}"; CH="${CH%%/*}"; CH="${CH%%\?*}"
+          if [ -z "$CH" ]; then echo "Aucune chaîne."; exit 1; fi
+          FILE="$OUT/${CH}_$(date +%Y-%m-%d_%H-%M).ts"
+          echo
+          echo "En attente / enregistrement de « $CH »."
+          echo "Ça démarre tout seul dès que le stream est en ligne."
+          echo "Ctrl+C pour arrêter. Le Mac reste éveillé pendant ce temps."
+          echo
+          caffeinate -i "$SL" --retry-streams 30 --twitch-disable-ads -o "$FILE" "twitch.tv/$CH" best
+          echo
+          echo "Terminé : $FILE"
+          [ -f "$FILE" ] && open -R "$FILE"
+          SH
+
+          chmod +x "$APP/Contents/MacOS/Streamlink" "$APP/Contents/Resources/record.command"
+          codesign --force --deep -s - "$APP"
+
+      - name: Créer le DMG
+        run: |
+          mkdir dmgroot
+          cp -R dist/Streamlink.app dmgroot/
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Streamlink" -srcfolder dmgroot -ov -format UDZO "Streamlink-${{ matrix.arch }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Streamlink-${{ matrix.arch }}
+          path: Streamlink-${{ matrix.arch }}.dmg
